@@ -1,0 +1,4 @@
+# Latido del repositorio. Lo actualiza solo el workflow
+# "Mantener la nube despierta" para que GitHub no apague el ping
+# diario a Supabase por falta de actividad (60 dias). No borrar.
+ultimo_latido=2026-12-18T00:00:00Z
