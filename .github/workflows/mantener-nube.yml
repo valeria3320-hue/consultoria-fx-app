@@ -6,17 +6,44 @@ name: Mantener la nube despierta
 #
 # OJO: esto PREVIENE la pausa. Si el proyecto YA esta pausado, un ping no lo
 # despierta: hay que darle "Restore" una vez en el dashboard de Supabase.
+#
+# Tres trabajos:
+#   ping   -> consulta Supabase (igual que antes, sin cambios).
+#   latido -> evita que GitHub apague este horario: si el ultimo commit tiene
+#             45 dias o mas, guarda un commit minimo en .keepalive con el
+#             GITHUB_TOKEN. Ademas comprueba a diario, sin cambiar nada, que
+#             el token si puede escribir. No toca la pagina (GitHub Pages).
+#   avisar -> si algo falla, abre (o comenta) un issue que menciona a la duena
+#             del repo, asi GitHub le manda correo. Cuando todo vuelve a salir
+#             bien, el issue se cierra solo.
+#
+# Para probar el correo: Actions -> "Mantener la nube despierta" -> Run workflow
+# -> marcar "probar_alarma". Se abre un aviso de PRUEBA; la siguiente corrida
+# buena lo cierra.
 
 on:
   schedule:
     - cron: '17 13 * * *'   # diario 13:17 UTC (~7:17 am CDMX)
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      probar_alarma:
+        description: 'Abrir un aviso de PRUEBA para confirmar que llega el correo'
+        type: boolean
+        default: false
   push:
     branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mantener-nube
+  cancel-in-progress: false
 
 jobs:
   ping:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - name: Ping a Supabase
@@ -33,3 +60,134 @@ jobs:
             echo "::error::Supabase no responde (HTTP $code). Si esta pausado: dashboard de Supabase -> Restore project."
             exit 1
           fi
+
+  latido:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write   # solo para el commit de .keepalive
+    env:
+      DIAS_LIMITE: 45   # GitHub apaga los horarios a los 60 dias sin actividad
+      RAMA: main
+    steps:
+      - uses: actions/checkout@v4
+      - name: Latido si el repo lleva 45+ dias sin commits
+        run: |
+          set -euo pipefail
+          ahora=$(date -u +%s)
+          ultimo=$(git log -1 --format=%ct)
+          dias=$(( (ahora - ultimo) / 86400 ))
+          echo "Ultimo commit: $(git log -1 --format='%ci  %s') (hace $dias dias)."
+
+          # Comprobacion diaria de que el token SI puede escribir. --dry-run no
+          # crea ni cambia nada; si falla, el trabajo falla y se abre el aviso
+          # con ~15 dias de margen antes de que GitHub apague el horario.
+          git push --dry-run origin "HEAD:refs/heads/comprobacion-latido"
+          echo "Permiso de escritura: OK."
+
+          if [ "$GITHUB_REF" != "refs/heads/$RAMA" ]; then
+            echo "Corrida en $GITHUB_REF (no en $RAMA): no se guarda latido."
+            exit 0
+          fi
+          if [ "$dias" -lt "$DIAS_LIMITE" ]; then
+            echo "Hay actividad reciente; no hace falta latido."
+            exit 0
+          fi
+
+          {
+            echo "# Latido del repositorio. Lo actualiza solo el workflow"
+            echo "# \"Mantener la nube despierta\" para que GitHub no apague el ping"
+            echo "# diario a Supabase por falta de actividad (60 dias). No borrar."
+            echo "ultimo_latido=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > .keepalive
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .keepalive
+          git commit -m "Latido automatico: $dias dias sin commits, mantiene vivo el ping diario [skip netlify]"
+          if git push origin "HEAD:$RAMA"; then
+            echo "Latido guardado."
+          else
+            # $RAMA cambio mientras corria: si ya entro un commit reciente,
+            # el repo ya tiene actividad y no hace falta el latido.
+            git fetch --depth=1 origin "$RAMA"
+            nuevo=$(git log -1 --format=%ct FETCH_HEAD)
+            if [ $(( (ahora - nuevo) / 86400 )) -lt "$DIAS_LIMITE" ]; then
+              echo "Entro un commit nuevo mientras corria; ya no hace falta latido."
+            else
+              echo "::error::No se pudo guardar el latido en $RAMA."
+              exit 1
+            fi
+          fi
+
+  avisar:
+    needs: [ping, latido]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write     # para abrir, comentar y cerrar el aviso
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TITULO: 'Aviso: falló el ping diario que mantiene despierta la nube del CRM'
+      CORRIDA: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      DUENA: ${{ github.repository_owner }}
+      PING: ${{ needs.ping.result }}
+      LATIDO: ${{ needs.latido.result }}
+      PRUEBA: ${{ inputs.probar_alarma == true }}
+    steps:
+      - name: Abrir o comentar el aviso (manda correo)
+        if: contains(needs.*.result, 'failure') || inputs.probar_alarma == true
+        run: |
+          set -euo pipefail
+          fecha=$(TZ=America/Mexico_City date '+%d-%m-%Y %H:%M')
+          {
+            if [ "$PRUEBA" = "true" ]; then
+              echo "**Esto es una PRUEBA** pedida a mano para confirmar que el correo llega. No hay que hacer nada: el siguiente ping bueno cierra este aviso solo."
+              echo
+            fi
+            echo "@$DUENA, aviso automático del $fecha (hora CDMX):"
+            echo
+            if [ "$PING" = "failure" ]; then
+              echo "- ❌ **La nube del CRM (Supabase, proyecto insitum-crm) no respondió.** Lo más probable es que esté pausada."
+            fi
+            if [ "$LATIDO" = "failure" ]; then
+              echo "- ❌ **No se pudo guardar el \"latido\" del repositorio.** Si no se arregla en unos 15 días, GitHub apagará el ping diario y la nube se pausaría."
+            fi
+            echo
+            echo "**Qué hacer:**"
+            if [ "$PING" = "failure" ]; then
+              echo "1. Entra a https://supabase.com/dashboard y abre el proyecto **insitum-crm**."
+              echo "2. Si dice *Paused*, da clic en **Restore project** y espera unos minutos."
+              echo "3. Abre el CRM y revisa que cargue tu información."
+              echo "4. Si sigue sin funcionar, pásale a Claude el enlace de abajo."
+            else
+              echo "- Pásale a Claude el enlace de abajo para que lo revise."
+            fi
+            echo
+            echo "Detalle técnico: $CORRIDA"
+            echo
+            echo "Cuando todo vuelva a salir bien, este aviso se cierra solo."
+          } > cuerpo.md
+
+          num=$(gh issue list --state open --limit 100 --json number,title \
+                | jq -r --arg t "$TITULO" '[.[] | select(.title == $t)][0].number // empty')
+          if [ -n "$num" ]; then
+            gh issue comment "$num" --body-file cuerpo.md
+            echo "Aviso #$num actualizado."
+          else
+            gh issue create --title "$TITULO" --body-file cuerpo.md
+          fi
+
+      - name: Cerrar el aviso si todo salió bien
+        if: needs.ping.result == 'success' && needs.latido.result == 'success' && inputs.probar_alarma != true
+        run: |
+          set -euo pipefail
+          num=$(gh issue list --state open --limit 100 --json number,title \
+                | jq -r --arg t "$TITULO" '[.[] | select(.title == $t)][0].number // empty')
+          if [ -z "$num" ]; then
+            echo "No hay avisos abiertos. Todo en orden."
+            exit 0
+          fi
+          fecha=$(TZ=America/Mexico_City date '+%d-%m-%Y %H:%M')
+          gh issue close "$num" --comment "✅ $fecha (hora CDMX): el ping y el latido salieron bien. Cierro este aviso."
