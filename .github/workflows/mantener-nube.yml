@@ -13,9 +13,10 @@ name: Mantener la nube despierta
 #             45 dias o mas, guarda un commit minimo en .keepalive con el
 #             GITHUB_TOKEN. Ademas comprueba a diario, sin cambiar nada, que
 #             el token si puede escribir. No toca la pagina (GitHub Pages).
-#   avisar -> si algo falla, abre (o comenta) un issue que menciona a la duena
-#             del repo, asi GitHub le manda correo. Cuando todo vuelve a salir
-#             bien, el issue se cierra solo.
+#   avisar -> si algo falla, abre un issue que menciona a la duena del repo,
+#             asi GitHub le manda UN correo. Mientras siga fallando no manda
+#             mas. Cuando todo vuelve a salir bien, cierra el issue (segundo y
+#             ultimo correo).
 #
 # Para probar el correo: Actions -> "Mantener la nube despierta" -> Run workflow
 # -> marcar "probar_alarma". Se abre un aviso de PRUEBA; la siguiente corrida
@@ -136,7 +137,7 @@ jobs:
       LATIDO: ${{ needs.latido.result }}
       PRUEBA: ${{ inputs.probar_alarma == true }}
     steps:
-      - name: Abrir o comentar el aviso (manda correo)
+      - name: Abrir el aviso (un solo correo por falla)
         if: contains(needs.*.result, 'failure') || inputs.probar_alarma == true
         run: |
           set -euo pipefail
@@ -167,14 +168,15 @@ jobs:
             echo
             echo "Detalle técnico: $CORRIDA"
             echo
-            echo "Cuando todo vuelva a salir bien, este aviso se cierra solo."
+            echo "Mientras siga fallando no te llegarán más correos. Cuando todo vuelva a salir bien, este aviso se cierra solo y te llega un último correo."
           } > cuerpo.md
 
+          # Un solo correo por falla: si el aviso ya esta abierto, no se comenta
+          # (cada comentario mandaria otro correo). La corrida sigue en rojo en Actions.
           num=$(gh issue list --state open --limit 100 --json number,title \
                 | jq -r --arg t "$TITULO" '[.[] | select(.title == $t)][0].number // empty')
           if [ -n "$num" ]; then
-            gh issue comment "$num" --body-file cuerpo.md
-            echo "Aviso #$num actualizado."
+            echo "Ya hay un aviso abierto (#$num); no se manda otro correo."
           else
             gh issue create --title "$TITULO" --body-file cuerpo.md
           fi
